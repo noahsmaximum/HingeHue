@@ -55,6 +55,10 @@ final class DesktopWindowController {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.rebuild() } }
+        // When every desktop window is covered (fullscreen app, locked screen), stop rendering and polling.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.reportVisibility() } }
         model.settings.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] in
@@ -84,5 +88,10 @@ final class DesktopWindowController {
             window.orderBack(nil)
             return window
         }
+        DispatchQueue.main.async { [weak self] in self?.reportVisibility() }
+    }
+
+    private func reportVisibility() {
+        model.setDesktopVisible(windows.contains { $0.occlusionState.contains(.visible) })
     }
 }

@@ -18,7 +18,7 @@ It stays linked to whatever macOS is actually showing — including **Shuffle**,
 - **Custom image** or **gradient presets** as alternative sources
 - **Menu bar color wheel** that rotates with the current hue
 - **Global shortcuts** — ⌃⌥⌘L lock, ⌃⌥⌘U reset lock, ⌃⌥⌘P pause
-- **Energy aware** — fast polling only while the lid moves; pauses when displays sleep, and optionally on battery or in Low Power Mode
+- **Energy aware** — 60 Hz only while the lid moves; no rendering or wallpaper checks while the desktop is covered or displays sleep; wallpaper polling only for Shuffle/dynamic wallpapers, with interval learning; a Responsiveness setting (Instant ≈0.2% CPU at rest, Balanced ≈0.1%, Battery Saver ≈0.03%); optional pause on battery or in Low Power Mode
 - **Launch at login**, multi-display support, built-in-display-only mode
 
 ## Requirements

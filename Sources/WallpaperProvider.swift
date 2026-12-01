@@ -15,17 +15,39 @@ extension NSScreen {
     }
 }
 
+extension NSImage {
+    /// A small copy for UI previews, so the settings window never scales a 5K image per frame.
+    func downscaled(maxWidth: CGFloat) -> NSImage {
+        guard let cg = cgImage(forProposedRect: nil, context: nil, hints: nil), CGFloat(cg.width) > maxWidth else { return self }
+        let height = Int(CGFloat(cg.height) * maxWidth / CGFloat(cg.width))
+        guard let ctx = CGContext(data: nil, width: Int(maxWidth), height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return self }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: Int(maxWidth), height: height))
+        guard let small = ctx.makeImage() else { return self }
+        return NSImage(cgImage: small, size: .zero)
+    }
+}
+
 /// Supplies the picture each desktop window should hue-shift.
 ///
 /// In "System Wallpaper" mode it stays linked to whatever macOS is actually showing — including
 /// Shuffle, dynamic and per-Space wallpapers — by capturing the system's own wallpaper window
-/// (owned by WindowManager, one layer below ours) with ScreenCaptureKit. A tiny thumbnail is
-/// compared every few seconds; a change triggers a full-resolution recapture. Without Screen
-/// Recording permission it falls back to the wallpaper file, which can't follow Shuffle.
+/// (owned by WindowManager, one layer below ours) with ScreenCaptureKit.
+///
+/// Energy rules:
+/// - Config changes, Space switches, display changes and wake trigger an immediate refresh.
+/// - Periodic checks run **only** when the configured wallpaper can change by itself (Shuffle,
+///   dynamic, Aerial) and the desktop is visible. A plain still image is never polled.
+/// - Checks are a 64×40 thumbnail of a cached window (no window-list query), backing off
+///   when nothing changes, and sleeping until just before the next change once the Shuffle
+///   interval has been learned.
 @MainActor
 final class WallpaperProvider: ObservableObject {
     /// Images keyed by display. Key 0 means "use on every display" (custom image).
     @Published private(set) var images: [CGDirectDisplayID: DisplayImage] = [:]
+    @Published private(set) var previewImage: NSImage?
     @Published private(set) var status = ""
     @Published private(set) var canCapture = CGPreflightScreenCaptureAccess()
     @Published private(set) var lastUpdated: Date?
@@ -33,11 +55,18 @@ final class WallpaperProvider: ObservableObject {
     private let settings: Settings
     private var thumbSignatures: [CGDirectDisplayID: [UInt8]] = [:]
     private var fileURLs: [CGDirectDisplayID: URL] = [:]
+    private var cachedWindows: [CGDirectDisplayID: SCWindow] = [:]
     private var pollTimer: Timer?
     private var storeWatcher: DispatchSourceFileSystemObject?
     private var pendingRefresh: Task<Void, Never>?
     private var capturing = false
     private var sourceKey = ""
+    private var visible = true
+    private var screensAsleep = false
+    private var missedWhileHidden = false
+    private var wallpaperChangesByItself = true
+    private var idlePolls = 0
+    private var changeTimes: [Date] = []
     private var cancellables = Set<AnyCancellable>()
 
     init(settings: Settings) {
@@ -48,8 +77,14 @@ final class WallpaperProvider: ObservableObject {
                               (NSWorkspace.screensDidWakeNotification, 1.0),
                               (NSWorkspace.didWakeNotification, 1.5)] {
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.scheduleRefresh(after: delay) }
+                MainActor.assumeIsolated {
+                    if name == NSWorkspace.screensDidWakeNotification { self?.screensAsleep = false }
+                    self?.scheduleRefresh(after: delay)
+                }
             }
+        }
+        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.screensAsleep = true; self?.scheduleNextPoll() }
         }
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -60,6 +95,7 @@ final class WallpaperProvider: ObservableObject {
             .sink { [weak self] in self?.settingsChanged() }
             .store(in: &cancellables)
 
+        wallpaperChangesByItself = Self.systemWallpaperChangesByItself()
         watchWallpaperStore()
         settingsChanged()
     }
@@ -68,11 +104,24 @@ final class WallpaperProvider: ObservableObject {
         images[display] ?? images[0] ?? images.values.first
     }
 
+    /// Called when the desktop windows become visible/hidden (e.g. a fullscreen app covers them).
+    func setVisible(_ newValue: Bool) {
+        guard newValue != visible else { return }
+        visible = newValue
+        if newValue && missedWhileHidden {
+            missedWhileHidden = false
+            refreshNow()
+        } else {
+            scheduleNextPoll()
+        }
+    }
+
     // MARK: Refresh scheduling
 
     func refreshNow() { scheduleRefresh(after: 0) }
 
     func scheduleRefresh(after seconds: Double) {
+        guard visible || settings.source != .system else { missedWhileHidden = true; return }
         pendingRefresh?.cancel()
         pendingRefresh = Task { [weak self] in
             if seconds > 0 { try? await Task.sleep(for: .seconds(seconds)) }
@@ -87,39 +136,103 @@ final class WallpaperProvider: ObservableObject {
         sourceKey = key
         fileURLs = [:]
         thumbSignatures = [:]
+        resetChangeLearning()
         refreshNow()
-        restartPolling()
     }
 
-    private func restartPolling() {
-        pollTimer?.invalidate()
-        guard settings.source == .system else { return }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: max(settings.checkInterval, 1), repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                Task { await self.poll() }
-            }
-        }
+    private func resetChangeLearning() {
+        idlePolls = 0
+        changeTimes = []
     }
 
     /// macOS rewrites this store whenever the wallpaper settings change, so it's an instant trigger.
     private func watchWallpaperStore() {
-        let path = NSHomeDirectory() + "/Library/Application Support/com.apple.wallpaper/Store"
-        let fd = open(path, O_EVTONLY)
+        let fd = open(Self.storeDirectory, O_EVTONLY)
         guard fd >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend, .attrib], queue: .main)
         source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.scheduleRefresh(after: 1.2) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.wallpaperChangesByItself = Self.systemWallpaperChangesByItself()
+                self.resetChangeLearning()
+                self.scheduleRefresh(after: 1.2)
+            }
         }
         source.setCancelHandler { close(fd) }
         source.resume()
         storeWatcher = source
     }
 
+    // MARK: Polling (only for wallpapers that change by themselves)
+
+    private func scheduleNextPoll() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        guard settings.source == .system, wallpaperChangesByItself, visible, !screensAsleep else { return }
+
+        let base = max(settings.checkInterval, 1)
+        // Back off gently (up to 4×) while nothing changes.
+        var delay = base * min(1 + Double(idlePolls) / 20, 4)
+        // Once the Shuffle interval is known, sleep until just before the next expected change.
+        if let period = learnedPeriod, let last = changeTimes.last {
+            let untilExpected = last.addingTimeInterval(period - 2).timeIntervalSinceNow
+            delay = untilExpected > base ? untilExpected : base
+        }
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                Task { await self.poll() }
+            }
+        }
+        timer.tolerance = delay * 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+        energyLog.debug("next wallpaper check in \(delay, format: .fixed(precision: 1))s")
+    }
+
+    /// The Shuffle period, once two consecutive intervals agree.
+    private var learnedPeriod: TimeInterval? {
+        guard changeTimes.count >= 3 else { return nil }
+        let n = changeTimes.count
+        let a = changeTimes[n - 1].timeIntervalSince(changeTimes[n - 2])
+        let b = changeTimes[n - 2].timeIntervalSince(changeTimes[n - 3])
+        guard a > 15, abs(a - b) < 0.15 * a else { return nil }
+        return min(a, b)
+    }
+
+    private func poll() async {
+        defer { scheduleNextPoll() }
+        guard settings.source == .system, !capturing else { return }
+        canCapture = CGPreflightScreenCaptureAccess()
+        if canCapture {
+            guard let thumbs = await captureWallpaper(thumbnail: true) else { return }
+            let changed = thumbs.contains { id, image in
+                guard let old = thumbSignatures[id] else { return true }
+                return Self.difference(old, Self.signature(image)) > 3
+            }
+            if changed {
+                idlePolls = 0
+                changeTimes = Array((changeTimes + [Date()]).suffix(4))
+                if let period = learnedPeriod { energyLog.info("learned shuffle period \(Int(period))s") }
+                // Give the system's own crossfade time to finish before taking the full capture.
+                scheduleRefresh(after: 1.5)
+            } else {
+                idlePolls += 1
+            }
+        } else {
+            var urls: [CGDirectDisplayID: URL] = [:]
+            for screen in NSScreen.screens {
+                urls[screen.displayID] = NSWorkspace.shared.desktopImageURL(for: screen)
+            }
+            if urls != fileURLs { loadSystemWallpaperFiles() }
+        }
+    }
+
     // MARK: Loading
 
     private func performRefresh() async {
+        defer { scheduleNextPoll() }
         switch settings.source {
         case .gradient:
             images = [:]
@@ -136,7 +249,7 @@ final class WallpaperProvider: ObservableObject {
 
         case .system:
             canCapture = CGPreflightScreenCaptureAccess()
-            if canCapture, let captured = await captureWallpaper(thumbnail: false), !captured.isEmpty {
+            if canCapture, let captured = await captureWallpaper(thumbnail: false, requery: true), !captured.isEmpty {
                 var updated: [CGDirectDisplayID: DisplayImage] = [:]
                 for (id, cgImage) in captured {
                     updated[id] = DisplayImage(image: NSImage(cgImage: cgImage, size: .zero))
@@ -145,32 +258,17 @@ final class WallpaperProvider: ObservableObject {
                 if let thumbs = await captureWallpaper(thumbnail: true) {
                     thumbSignatures = thumbs.mapValues(Self.signature)
                 }
-                status = "Mirroring the system wallpaper (follows Shuffle, Spaces & dynamic wallpapers)"
+                status = wallpaperChangesByItself
+                    ? "Mirroring the system wallpaper (following Shuffle / dynamic changes)"
+                    : "Mirroring the system wallpaper (still image — no polling needed)"
             } else {
                 loadSystemWallpaperFiles()
             }
         }
+        let main = NSScreen.main?.displayID ?? 0
+        previewImage = image(for: main)?.image.downscaled(maxWidth: 560)
         lastUpdated = Date()
-    }
-
-    private func poll() async {
-        guard settings.source == .system, !capturing else { return }
-        canCapture = CGPreflightScreenCaptureAccess()
-        if canCapture {
-            guard let thumbs = await captureWallpaper(thumbnail: true) else { return }
-            let changed = thumbs.contains { id, image in
-                guard let old = thumbSignatures[id] else { return true }
-                return Self.difference(old, Self.signature(image)) > 3
-            }
-            // Give the system's own crossfade time to finish before taking the full capture.
-            if changed { scheduleRefresh(after: 1.5) }
-        } else {
-            var urls: [CGDirectDisplayID: URL] = [:]
-            for screen in NSScreen.screens {
-                urls[screen.displayID] = NSWorkspace.shared.desktopImageURL(for: screen)
-            }
-            if urls != fileURLs { loadSystemWallpaperFiles() }
-        }
+        energyLog.info("refreshed: \(self.status, privacy: .public)")
     }
 
     /// Fallback without Screen Recording permission: read the wallpaper file directly.
@@ -205,30 +303,56 @@ final class WallpaperProvider: ObservableObject {
             .first
     }
 
+    // MARK: Wallpaper configuration
+
+    private static let storeDirectory = NSHomeDirectory() + "/Library/Application Support/com.apple.wallpaper/Store"
+
+    /// True unless every active wallpaper choice is a single still image file. Unknown formats
+    /// count as "changes by itself" so we never miss updates.
+    private static func systemWallpaperChangesByItself() -> Bool {
+        let url = URL(fileURLWithPath: storeDirectory + "/Index.plist")
+        guard let data = try? Data(contentsOf: url),
+              let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return true }
+
+        var choices: [[String: Any]] = []
+        func collect(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                if let list = dict["Choices"] as? [[String: Any]] { choices += list }
+                dict.values.forEach(collect)
+            } else if let array = node as? [Any] {
+                array.forEach(collect)
+            }
+        }
+        for (key, value) in root where key != "SystemDefault" { collect(value) }
+        guard !choices.isEmpty else { return true }
+
+        let changes = choices.contains { choice in
+            guard choice["Provider"] as? String == "com.apple.wallpaper.choice.image",
+                  let configData = choice["Configuration"] as? Data,
+                  let config = try? PropertyListSerialization.propertyList(from: configData, format: nil) as? [String: Any],
+                  let type = config["type"] as? String
+            else { return true }
+            return type != "imageFile"
+        }
+        energyLog.info("wallpaper changes by itself: \(changes)")
+        return changes
+    }
+
     // MARK: Capture
 
-    private func captureWallpaper(thumbnail: Bool) async -> [CGDirectDisplayID: CGImage]? {
+    /// Captures each display's wallpaper window. Thumbnail polls reuse the cached window list;
+    /// a full refresh (or a failure) re-queries it.
+    private func captureWallpaper(thumbnail: Bool, requery: Bool = false) async -> [CGDirectDisplayID: CGImage]? {
         capturing = true
         defer { capturing = false }
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            let desktopLevel = Int(CGWindowLevelForKey(.desktopWindow))
-            let candidates = content.windows.filter { window in
-                let app = window.owningApplication
-                let isWindowManager = app?.bundleIdentifier == "com.apple.WindowManager" || app?.applicationName == "WindowManager"
-                return isWindowManager && window.windowLayer < desktopLevel
-            }
-
+            if requery || cachedWindows.isEmpty { try await refreshWindowCache() }
             var result: [CGDirectDisplayID: CGImage] = [:]
             for screen in NSScreen.screens {
                 let id = screen.displayID
+                guard let window = cachedWindows[id] else { continue }
                 let bounds = CGDisplayBounds(id)
-                let matches = candidates.filter { window in
-                    let overlap = window.frame.intersection(bounds)
-                    return !overlap.isNull && overlap.width * overlap.height >= bounds.width * bounds.height * 0.9
-                }
-                guard let window = matches.first(where: { $0.isOnScreen }) ?? matches.first else { continue }
-
                 let config = SCStreamConfiguration()
                 let scale = screen.backingScaleFactor
                 config.width = thumbnail ? 64 : Int(bounds.width * scale)
@@ -240,9 +364,30 @@ final class WallpaperProvider: ObservableObject {
             if result.isEmpty { status = "Couldn't find the system wallpaper window" }
             return result
         } catch {
+            cachedWindows = [:]
             status = "Capture failed: \(error.localizedDescription)"
             return nil
         }
+    }
+
+    private func refreshWindowCache() async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let desktopLevel = Int(CGWindowLevelForKey(.desktopWindow))
+        let candidates = content.windows.filter { window in
+            let app = window.owningApplication
+            let isWindowManager = app?.bundleIdentifier == "com.apple.WindowManager" || app?.applicationName == "WindowManager"
+            return isWindowManager && window.windowLayer < desktopLevel
+        }
+        var map: [CGDirectDisplayID: SCWindow] = [:]
+        for screen in NSScreen.screens {
+            let bounds = CGDisplayBounds(screen.displayID)
+            let matches = candidates.filter { window in
+                let overlap = window.frame.intersection(bounds)
+                return !overlap.isNull && overlap.width * overlap.height >= bounds.width * bounds.height * 0.9
+            }
+            map[screen.displayID] = matches.first(where: { $0.isOnScreen }) ?? matches.first
+        }
+        cachedWindows = map
     }
 
     /// 16×10 RGBA fingerprint used to notice wallpaper changes cheaply.

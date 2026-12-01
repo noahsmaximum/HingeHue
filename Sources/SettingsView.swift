@@ -31,8 +31,8 @@ struct SettingsView: View {
             ZStack {
                 if settings.source == .gradient {
                     LinearGradient(colors: settings.gradientPreset.colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-                } else if let item = provider.image(for: NSScreen.main?.displayID ?? 0) {
-                    Image(nsImage: item.image).resizable().scaledToFill()
+                } else if let preview = provider.previewImage {
+                    Image(nsImage: preview).resizable().scaledToFill()
                 } else {
                     Color.black
                 }
@@ -228,6 +228,10 @@ struct SettingsView: View {
                 Toggle("Show lid angle next to the icon", isOn: $settings.showAngleInMenuBar)
             }
             Section("Power") {
+                Picker("Responsiveness", selection: $settings.responsiveness) {
+                    ForEach(Responsiveness.allCases) { Text($0.label).tag($0) }
+                }
+                Text(settings.responsiveness.detail).font(.caption).foregroundStyle(.secondary)
                 Toggle("Pause", isOn: $settings.paused)
                 Toggle("Pause on battery", isOn: $settings.pauseOnBattery)
                 Toggle("Pause in Low Power Mode", isOn: $settings.pauseInLowPower)

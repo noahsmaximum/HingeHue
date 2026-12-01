@@ -44,9 +44,24 @@ final class AppModel {
     let provider: WallpaperProvider
     let login = LoginItem()
 
+    private var desktopVisible = true
+    private var settingsVisible = false
+
     init() {
         sensor = SensorController(settings: settings)
         provider = WallpaperProvider(settings: settings)
+    }
+
+    // Only spend energy on rendering and polling while something on screen shows it.
+    func setDesktopVisible(_ visible: Bool) {
+        desktopVisible = visible
+        provider.setVisible(visible)
+        sensor.setVisible(desktopVisible || settingsVisible)
+    }
+
+    func setSettingsVisible(_ visible: Bool) {
+        settingsVisible = visible
+        sensor.setVisible(desktopVisible || settingsVisible)
     }
 
     /// Make the current lid angle show the wallpaper's original colors.
@@ -85,7 +100,7 @@ final class AppModel {
 // MARK: - App delegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var model: AppModel!
     private var desktop: DesktopWindowController!
     private var menu: StatusMenuController!
@@ -123,10 +138,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.isReleasedWhenClosed = false
             window.center()
             window.setFrameAutosaveName("HingeHueSettings")
+            window.delegate = self
             settingsWindow = window
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        model.setSettingsVisible(window.occlusionState.contains(.visible))
+    }
+
+    /// Tear the settings UI down on close so it stops observing (and redrawing) in the background.
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        model.setSettingsVisible(false)
+        DispatchQueue.main.async { [weak self] in self?.settingsWindow = nil }
     }
 }
 

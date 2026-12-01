@@ -52,6 +52,35 @@ enum ResponseCurve: String, CaseIterable, Identifiable {
     }
 }
 
+/// How quickly the first movement of a resting lid is noticed. The sensor pushes one free reading
+/// per second; each extra reading costs ~0.5 ms of CPU.
+enum Responsiveness: String, CaseIterable, Identifiable {
+    case instant, balanced, batterySaver
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .instant: return "Instant"
+        case .balanced: return "Balanced"
+        case .batterySaver: return "Battery Saver"
+        }
+    }
+    /// Readings per second while the lid is still (including the free pushed one).
+    var readsPerSecond: Int {
+        switch self {
+        case .instant: return 4
+        case .balanced: return 2
+        case .batterySaver: return 1
+        }
+    }
+    var detail: String {
+        switch self {
+        case .instant: return "Reacts within ¼ s. About 0.2% CPU while the lid is still."
+        case .balanced: return "Reacts within ½ s. About 0.1% CPU while the lid is still."
+        case .batterySaver: return "Reacts within 1 s. About 0.03% CPU while the lid is still."
+        }
+    }
+}
+
 /// All user preferences, persisted to UserDefaults.
 @MainActor
 final class Settings: ObservableObject {
@@ -89,6 +118,7 @@ final class Settings: ObservableObject {
     @Published var showAngleInMenuBar = false { didSet { d.set(showAngleInMenuBar, forKey: "showAngleInMenuBar") } }
     @Published var pauseOnBattery = false { didSet { d.set(pauseOnBattery, forKey: "pauseOnBattery") } }
     @Published var pauseInLowPower = true { didSet { d.set(pauseInLowPower, forKey: "pauseInLowPower") } }
+    @Published var responsiveness = Responsiveness.instant { didSet { d.set(responsiveness.rawValue, forKey: "responsiveness") } }
 
     private init() { load() }
 
@@ -120,6 +150,7 @@ final class Settings: ObservableObject {
         showAngleInMenuBar = flag("showAngleInMenuBar", false)
         pauseOnBattery = flag("pauseOnBattery", false)
         pauseInLowPower = flag("pauseInLowPower", true)
+        responsiveness = Responsiveness(rawValue: d.string(forKey: "responsiveness") ?? "") ?? .instant
     }
 
     func resetAll() {
